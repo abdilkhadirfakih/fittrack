@@ -1,0 +1,173 @@
+name: Deploy FitTrack web to GitHub Pages
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fittrack-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+      - name: Prepare browser compatibility
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import json, re, os
+
+          # Changes are applied only in the disposable GitHub Actions checkout.
+          p = Path('package.json')
+          package = json.loads(p.read_text())
+          package['dependencies'].update({'react-dom': package['dependencies']['react'], 'react-native-web': '~0.21.0', '@expo/metro-runtime': '~58.0.0'})
+          p.write_text(json.dumps(package, indent=2) + '\n')
+          p = Path('app.json')
+          config = json.loads(p.read_text())
+          expo = config['expo']
+          expo.setdefault('web', {}).update({'bundler': 'metro', 'output': 'single'})
+          expo.setdefault('experiments', {})['baseUrl'] = '/' + os.environ['GITHUB_REPOSITORY'].split('/')[-1]
+          p.write_text(json.dumps(config, indent=2) + '\n')
+
+          p = Path('config/firebase.js')
+          s = p.read_text()
+          # Use browser Firebase Auth persistence instead of the React Native adapter.
+          s = s.replace('  initializeAuth,\n', '').replace('  getReactNativePersistence,\n', '')
+          s = re.sub(r"import AsyncStorage from\s*'@react-native-async-storage/async-storage';", '', s)
+          s = re.sub(r'let auth;.*?\nconst db', 'const auth = getAuth(app);\n\nconst db', s, flags=re.S)
+          assert 'getReactNativePersistence' not in s and 'const auth = getAuth(app)' in s
+          Path('config/firebase.web.js').write_text(s)
+
+          Path('components/RotaHaritasi.web.js').write_text("""import Svg, { Polyline, Circle } from 'react-native-svg';
+          import { Kart, Yazi } from './UI';
+          import { COLORS } from '../constants/theme';
+
+          export default function RotaHaritasi({ route = [] }) {
+            if (!route.length) return <Kart><Yazi bold>GPS rotası</Yazi><Yazi>Henüz geçerli konum verisi alınmadı.</Yazi></Kart>;
+            const lat0 = route[0].latitude;
+            const scale = Math.max(0.01, Math.cos(lat0 * Math.PI / 180));
+            const points = route.map(p => ({ x: (p.longitude - route[0].longitude) * scale, y: lat0 - p.latitude, segment: p.segment || 1 }));
+            const xs = points.map(p => p.x), ys = points.map(p => p.y);
+            const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+            const k = Math.min(280 / Math.max(maxX - minX, 0.000001), 190 / Math.max(maxY - minY, 0.000001));
+            const x = p => 160 + (p.x - (minX + maxX) / 2) * k;
+            const y = p => 115 + (p.y - (minY + maxY) / 2) * k;
+            const groups = {};
+            points.forEach(p => (groups[p.segment] ||= []).push(p));
+            const first = points[0], last = points[points.length - 1];
+            return <Kart style={{backgroundColor: COLORS.peach}}>
+              <Yazi bold>GPS rotası (şematik)</Yazi>
+              <Svg width="100%" height={230} viewBox="0 0 320 230">
+                {Object.entries(groups).map(([id, ps]) => <Polyline key={id} points={ps.map(p => `${x(p)},${y(p)}`).join(' ')} stroke={COLORS.primary} strokeWidth={4} fill="none" />)}
+                <Circle cx={x(first)} cy={y(first)} r={7} fill={COLORS.success}/>
+                {points.length > 1 && <Circle cx={x(last)} cy={y(last)} r={7} fill={COLORS.accent}/>}
+              </Svg>
+              <Yazi>Yeşil: başlangıç · Kahverengi: son konum</Yazi>
+              <Yazi>Tarayıcı sürümünde sokak haritası yerine rota çizimi gösterilir.</Yazi>
+            </Kart>;
+          }
+          """)
+
+          Path('services/notificationService.web.js').write_text("""// Background scheduling requires the native app.
+          export async function bildirimIzniAl() {
+            if (typeof Notification === 'undefined') return false;
+            try { return (await Notification.requestPermission()) === 'granted'; } catch { return false; }
+          }
+          export async function hatirlaticiIptal() {}
+          export async function hatirlaticiAyarla() { return false; }
+          export async function anlikBildirim(title, body) {
+            if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
+            try { new Notification(title, { body }); return true; } catch { return false; }
+          }
+          export async function testBildirimi() {
+            if (!(await bildirimIzniAl())) return false;
+            try { new Notification('FitTrack', {body:'Bildirim sistemi çalışıyor.'}); return true; } catch { return false; }
+          }
+          """)
+
+          Path('utils/browserUI.js').write_text("""export const Alert = {
+            alert(title, message, buttons) {
+              const text = [title, message].filter(Boolean).join('\\n\\n');
+              if (Array.isArray(buttons) && buttons.length > 1) {
+                const action = buttons.find(b => b.style !== 'cancel');
+                if (action && window.confirm(text)) action.onPress?.();
+              } else { window.alert(text); buttons?.[0]?.onPress?.(); }
+            },
+          };
+          export const Share = {
+            async share({ message }) {
+              if (navigator.share) return navigator.share({ text: message });
+              if (navigator.clipboard) { await navigator.clipboard.writeText(message); window.alert('Paylaşım metni kopyalandı.'); return; }
+              window.prompt('Paylaşım metnini kopyalayın:', message);
+            },
+          };
+          """)
+          for p in Path('app').rglob('*.js'):
+              s = p.read_text()
+              found = []
+              def replace(m):
+                  names = [n.strip() for n in m.group(1).split(',') if n.strip()]
+                  found.extend(n for n in names if n in ('Alert', 'Share'))
+                  names = [n for n in names if n not in ('Alert', 'Share')]
+                  return 'import { ' + ', '.join(names) + " } from 'react-native';" if names else ''
+              s = re.sub(r"import\s*\{([^{}]+)\}\s*from\s*'react-native';", replace, s)
+              if found:
+                  s = "import { " + ', '.join(found) + " } from '../../utils/browserUI';\n" + s
+                  p.write_text(s)
+          # Preserve reminder preferences for the mobile app, but do not promise web background scheduling.
+          p = Path('app/(main)/profil.js')
+          s = p.read_text()
+          s, n = re.subn(r'let reminderEnabled = enabled;\s*if \(enabled\) \{.*?\n\s*await profilKaydet', 'const reminderEnabled = enabled;\n\n      await profilKaydet', s, count=1, flags=re.S)
+          assert n == 1, 'Profile source differs from expected version'
+          s = s.replace('Hatırlatıcılar\n        </Baslik>', 'Hatırlatıcılar\n        </Baslik>\n        <Yazi>Günlük arka plan hatırlatmaları yalnızca mobil uygulamada çalışır. Ayarlarınız mobil uygulama için saklanır.</Yazi>')
+          s = s.replace('Bildirim yaklaşık 5 saniye sonra gösterilecektir.', 'Test bildirimi gösterildi.')
+          p.write_text(s)
+          # Disable the unsupported browser pedometer; the existing manual fallback remains active.
+          p = Path('hooks/useWorkout.js')
+          s = p.read_text().replace("import { Pedometer } from 'expo-sensors';", 'const Pedometer = { isAvailableAsync: async () => false };')
+          p.write_text(s)
+          PYCODE
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Check Expo dependency versions
+        run: npx expo install --check
+      - name: Test calculations
+        run: npm test
+      - name: Export website
+        env:
+          EXPO_PUBLIC_FIREBASE_API_KEY: ${{ vars.EXPO_PUBLIC_FIREBASE_API_KEY }}
+          EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN: ${{ vars.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN }}
+          EXPO_PUBLIC_FIREBASE_PROJECT_ID: ${{ vars.EXPO_PUBLIC_FIREBASE_PROJECT_ID }}
+          EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET: ${{ vars.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET }}
+          EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID }}
+          EXPO_PUBLIC_FIREBASE_APP_ID: ${{ vars.EXPO_PUBLIC_FIREBASE_APP_ID }}
+        run: |
+          node -e 'for (const name of ["API_KEY","AUTH_DOMAIN","PROJECT_ID","STORAGE_BUCKET","MESSAGING_SENDER_ID","APP_ID"]) if (!process.env["EXPO_PUBLIC_FIREBASE_" + name]) throw Error("Missing Firebase variable: " + name)'
+          npx expo export --platform web
+          test -s dist/index.html
+          cp dist/index.html dist/404.html
+          touch dist/.nojekyll
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
